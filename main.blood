@@ -1,0 +1,188 @@
+/// notes_server: a REST API for notes built with Blood 0.0.23.
+/// Endpoints:
+///   GET    /notes          - list all notes
+///   POST   /notes          - create a note
+///   GET    /notes/{id}     - get a note by id
+///   PUT    /notes/{id}     - update a note
+///   DELETE /notes/{id}     - delete a note
+namespace notes_server
+
+/// A single note.
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    pub id: u64,
+    pub title: str,
+    pub content: str,
+    pub done: bool,
+}
+
+/// Request to create a new note.
+@derive(std.Json, Eq, Show)
+pub struct CreateNote {
+    pub title: str,
+    pub content: str,
+}
+
+/// Request to update an existing note.
+@derive(std.Json, Eq, Show)
+pub struct UpdateNote {
+    pub title: Option<str>,
+    pub content: Option<str>,
+    pub done: Option<bool>,
+}
+
+/// Notes API: CRUD operations over notes stored in memory.
+@derive(http.Api)
+service NotesApi {
+    @http.get(path: "/notes")
+    fn list() -> Vec<Note> fails { std.sys.IoError };
+
+    @http.post(path: "/notes")
+    fn create(body: CreateNote) -> Note fails { std.sys.IoError };
+
+    @http.get(path: "/notes/{id}")
+    fn get(id: u64) -> Note fails { std.NotFound, std.sys.IoError };
+
+    @http.put(path: "/notes/{id}")
+    fn update(id: u64, body: UpdateNote) -> Note fails { std.NotFound, std.sys.IoError };
+
+    @http.delete(path: "/notes/{id}")
+    fn delete(id: u64) -> () fails { std.NotFound, std.sys.IoError };
+}
+
+/// In-memory layer implementing the NotesApi.
+layer NotesLayer: NotesApi {
+    let notes: std.sync.Mutex<std.Map<u64, Note>> = std.sync.Mutex.new(std.Map.new())
+    let next_id: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)
+
+    fn list() -> Vec<Note> fails { std.sys.IoError } {
+        let out: Vec<Note> = Vec.new()
+        notes.with { n => 
+            for entry in n.entries() {
+                out.push(entry.1.clone())
+            }
+        }
+        out
+    }
+
+    fn create(body: CreateNote) -> Note fails { std.sys.IoError } {
+        let id = next_id.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        let note = Note {
+            id: id,
+            title: body.title.clone(),
+            content: body.content.clone(),
+            done: false,
+        }
+        notes.with { mut n => n.insert(id, note.clone()) }
+        note
+    }
+
+    fn get(id: u64) -> Note fails { std.NotFound, std.sys.IoError } {
+        notes.with { n => match n.lookup(id) {
+            .Some(n) => n.clone(),
+            .None => fail std.NotFound { },
+        } }
+    }
+
+    fn update(id: u64, body: UpdateNote) -> Note fails { std.NotFound, std.sys.IoError } {
+        notes.with { mut n => match n.lookup(id) {
+            .Some(note) => {
+                let modified = note.clone()
+                let title_opt = body.title.clone()
+                let content_opt = body.content.clone()
+                let done_opt = body.done.clone()
+                match title_opt {
+                    .Some(t) => modified.title = t,
+                    .None => { }
+                }
+                match content_opt {
+                    .Some(c) => modified.content = c,
+                    .None => { }
+                }
+                match done_opt {
+                    .Some(d) => modified.done = d,
+                    .None => { }
+                }
+                n.insert(id, modified.clone())
+                modified
+            }
+            .None => fail std.NotFound { },
+        } }
+    }
+
+    fn delete(id: u64) -> () fails { std.NotFound, std.sys.IoError } {
+        let existed = notes.with { mut n => match n.remove(id) {
+            .Some(_) => true,
+            .None => false,
+        } }
+        if !existed {
+            fail std.NotFound { }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, NotesLayer, NotesApi.Http.App } {
+        std.sys.Stdio.write_out("notes_server: http://localhost:8080/notes\n")?
+        http.serve(8081)?
+        0u8
+    }
+}
+
+test "create and list notes" {
+    provide { NotesLayer, NotesApi.Http.App, http.Call.Loopback } {
+        let api = NotesApi.Http.Client { base: "http://local" }
+        let created = api.create(CreateNote { title: "hello".clone(), content: "world".clone() })?
+        assert created.id == 1u64
+        assert created.title == "hello"
+        assert created.content == "world"
+        assert created.done == false
+
+        let all = api.list()?
+        assert all.len() == 1u64
+        assert all[0].id == 1u64
+    }
+}
+
+test "get a single note" {
+    provide { NotesLayer, NotesApi.Http.App, http.Call.Loopback } {
+        let api = NotesApi.Http.Client { base: "http://local" }
+        api.create(CreateNote { title: "a".clone(), content: "b".clone() })?
+        let note = api.get(1u64)?
+        assert note.id == 1u64
+        assert note.title == "a"
+    }
+}
+
+test "get missing note returns not found" {
+    provide { NotesLayer, NotesApi.Http.App, http.Call.Loopback } {
+        let api = NotesApi.Http.Client { base: "http://local" }
+        let ok = try { api.get(999u64)?; false } catch { _ => true }
+        assert ok == true
+    }
+}
+
+test "update a note" {
+    provide { NotesLayer, NotesApi.Http.App, http.Call.Loopback } {
+        let api = NotesApi.Http.Client { base: "http://local" }
+        api.create(CreateNote { title: "old".clone(), content: "text".clone() })?
+        let updated = api.update(1u64, UpdateNote {
+            title: .Some("new".clone()),
+            content: .None,
+            done: .Some(true),
+        })?
+        assert updated.title == "new"
+        assert updated.content == "text"
+        assert updated.done == true
+    }
+}
+
+test "delete a note" {
+    provide { NotesLayer, NotesApi.Http.App, http.Call.Loopback } {
+        let api = NotesApi.Http.Client { base: "http://local" }
+        api.create(CreateNote { title: "tmp".clone(), content: "x".clone() })?
+        api.delete(1u64)?
+        let all = api.list()?
+        assert all.len() == 0u64
+    }
+}
