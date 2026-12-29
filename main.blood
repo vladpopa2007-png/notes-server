@@ -124,7 +124,7 @@ layer NotesLayer: NotesApi {
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host, NotesLayer, NotesApi.Http.App } {
         std.sys.Stdio.write_out("notes_server: http://localhost:8080/notes\n")?
-        http.serve(8081)?
+        http.serve(8082)?
         0u8
     }
 }
